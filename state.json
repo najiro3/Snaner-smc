@@ -266,7 +266,7 @@
   "symbol": "EURUSD",
   "kind": "Canal baissier (rebond haut)",
   "key": "S2|EURUSD|30|canal|2026-12-16T07:00:00+00:00|20261216",
-  "phase": "touched",
+  "phase": "done",
   "touch_t": "2026-12-16 15:00:00+00:00",
   "zone": [
    1.0706836827239707,
@@ -309,7 +309,7 @@
   "symbol": "GBPJPY",
   "kind": "Canal baissier (rebond haut)",
   "key": "S2|GBPJPY|30|canal|2026-12-16T10:00:00+00:00|20261216",
-  "phase": "touched",
+  "phase": "done",
   "touch_t": "2026-12-16 15:00:00+00:00",
   "zone": [
    206.82701779733668,
