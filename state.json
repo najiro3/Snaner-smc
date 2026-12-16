@@ -6,7 +6,7 @@
   "symbol": "GBPJPY",
   "kind": "Double sommet",
   "key": "S2|GBPJPY|30|Double sommet|2026-12-15T18:00:00+00:00",
-  "phase": "armed",
+  "phase": "expired",
   "brk_t": "2026-12-16 07:00:00+00:00",
   "zone": [
    207.33778970866067,
