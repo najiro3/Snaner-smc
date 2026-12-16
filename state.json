@@ -94,7 +94,7 @@
   "symbol": "EURUSD",
   "kind": "Canal baissier (rebond haut)",
   "key": "S2|EURUSD|15|canal|2026-12-16T10:00:00+00:00|20261216",
-  "phase": "touched",
+  "phase": "done",
   "touch_t": "2026-12-16 14:00:00+00:00",
   "zone": [
    1.0704835926902936,
@@ -137,7 +137,7 @@
   "symbol": "GBPUSD",
   "kind": "Canal baissier (rebond haut)",
   "key": "S2|GBPUSD|30|canal|2026-12-15T22:00:00+00:00|20261216",
-  "phase": "touched",
+  "phase": "invalid",
   "touch_t": "2026-12-16 13:30:00+00:00",
   "zone": [
    1.2766431732915569,
@@ -180,7 +180,7 @@
   "symbol": "GBPJPY",
   "kind": "Canal baissier (rebond haut)",
   "key": "S2|GBPJPY|30|canal|2026-12-16T04:00:00+00:00|20261216",
-  "phase": "touched",
+  "phase": "expired",
   "touch_t": "2026-12-16 13:30:00+00:00",
   "zone": [
    206.9297415698027,
@@ -223,7 +223,7 @@
   "symbol": "EURJPY",
   "kind": "Canal baissier (rebond haut)",
   "key": "S2|EURJPY|15|canal|2026-12-16T08:00:00+00:00|20261216",
-  "phase": "touched",
+  "phase": "invalid",
   "touch_t": "2026-12-16 14:00:00+00:00",
   "zone": [
    173.38223884971248,
