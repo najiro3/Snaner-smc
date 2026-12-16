@@ -51,7 +51,7 @@
   "symbol": "BTCUSD",
   "kind": "Canal baissier (rebond haut)",
   "key": "S2|BTCUSD|15|canal|2026-12-16T05:00:00+00:00|20261216",
-  "phase": "touched",
+  "phase": "done",
   "touch_t": "2026-12-16 10:15:00+00:00",
   "zone": [
    43950.26212250253,
