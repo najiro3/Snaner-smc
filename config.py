@@ -41,7 +41,7 @@ TOO_LATE_R = 0.5            # si le prix a déjà fait 0,5R vers le TP : pas d'a
 
 # Horaires (heure de Bertoua)
 LOCAL_TZ = "Africa/Douala"
-SESSIONS = [(9, 12), (14, 17)]      # setups 1 à 5 (confirmation M5)
+SESSIONS = [(8,21)]      # setups 1 à 5 (confirmation M5) un
 ASIA = (2, 7)                       # range asiatique pour l'AMD
 LONDON = (7, 12)                    # manipulation AMD
 DS_TZ = "Europe/Paris"
