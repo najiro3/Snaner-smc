@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Scanner SMC -> alertes Telegram avec image.
+"""Scanner SMC v2 : une alerte = 3 images (H4, setup, confirmation M5) + message + backtest.
 Lancé toutes les 5 minutes par GitHub Actions. Ne passe AUCUN ordre."""
 import json
 import os
@@ -10,249 +10,262 @@ import pandas as pd
 import requests
 
 import config as C
-from chart import render
-from engine import fetch_5m, resample, h4_bias, in_sessions, news_block, fmt
-import setups as S
+from engine import fetch, resample, H4Context, in_sessions, news_block, fmt
+from patterns import detect
+from confirm import m5_confirm, simulate, stats
+from chart import render_h4, render_setup, render_entry
 
-STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
+HERE = os.path.dirname(os.path.abspath(__file__))
+STATE_FILE = os.path.join(HERE, "state.json")
 TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
 CHAT = os.environ.get("TELEGRAM_CHAT_ID", "")
-DRY = os.environ.get("DRY_RUN") == "1"          # test : images enregistrées au lieu d'envoyées
+DRY = os.environ.get("DRY_RUN") == "1"
 OUT_DIR = os.environ.get("OUT_DIR", "alertes_test")
-
-NAMES = {"S1": "Setup 1 · Order Block (Kasper)", "S2": "Setup 2 · Figure", "S3": "Setup 3 · Double Structure (Benjamin)"}
 
 
 # ------------------------------------------------------------ Telegram
-def send(text, png=None):
+def send_album(pngs, text):
     if DRY or not TOKEN:
         os.makedirs(OUT_DIR, exist_ok=True)
-        k = len(os.listdir(OUT_DIR))
+        k = len([f for f in os.listdir(OUT_DIR) if f.endswith(".txt")])
+        for i, p in enumerate(pngs):
+            with open(os.path.join(OUT_DIR, f"{k:03d}_{i + 1}.png"), "wb") as f:
+                f.write(p)
         with open(os.path.join(OUT_DIR, f"{k:03d}.txt"), "w", encoding="utf-8") as f:
             f.write(text)
-        if png:
-            with open(os.path.join(OUT_DIR, f"{k:03d}.png"), "wb") as f:
-                f.write(png)
         print("---- ALERTE ----\n" + text)
         return
     base = f"https://api.telegram.org/bot{TOKEN}"
-    if png:
-        r = requests.post(f"{base}/sendPhoto", data={"chat_id": CHAT, "caption": text[:1024], "parse_mode": "HTML"},
-                          files={"photo": ("alerte.png", png)}, timeout=30)
-    else:
-        r = requests.post(f"{base}/sendMessage", data={"chat_id": CHAT, "text": text, "parse_mode": "HTML"}, timeout=30)
+    files = {f"p{i}": (f"p{i}.png", p) for i, p in enumerate(pngs)}
+    media = [{"type": "photo", "media": f"attach://p{i}"} for i in range(len(pngs))]
+    short = len(text) <= 1000
+    if short:
+        media[0]["caption"] = text
+        media[0]["parse_mode"] = "HTML"
+    r = requests.post(f"{base}/sendMediaGroup", data={"chat_id": CHAT, "media": json.dumps(media)}, files=files, timeout=60)
     if not r.ok:
         print("Erreur Telegram :", r.text)
+    if not short:
+        requests.post(f"{base}/sendMessage", data={"chat_id": CHAT, "text": text, "parse_mode": "HTML"}, timeout=30)
 
 
-# ------------------------------------------------------------ messages
-def side(d):
-    return "🟢 ACHAT" if d == 1 else "🔴 VENTE"
-
-
-def side_plain(d):
-    return "ACHAT" if d == 1 else "VENTE"
-
-
-def ecart(p, cur, sym):
-    diff = p - cur
-    return f"{fmt(p, sym)} ({'+' if diff >= 0 else '−'}{fmt(abs(diff), sym)})"
-
-
-def stars_txt(sig):
-    return "⭐" * int(sig.get("stars") or 0)
-
-
-def msg_zone(sig, cur):
-    sym = sig["symbol"]
-    lo, hi = sig["zone"]
-    head = "⚠️ ZONE TOUCHÉE" if sig["setup"] == "S1" else ("⚠️ CASSURE" if sig.get("phase") == "armed" else "⚠️ ZONE TOUCHÉE")
-    lines = [f"<b>{head} – {sym} M{sig['tf']}</b>  {stars_txt(sig)}",
-             f"{NAMES[sig['setup']]}" + (f" · {sig['kind']}" if sig.get("kind") else ""),
-             f"Sens prévu : {side(sig['dir'])}",
-             f"Zone : {fmt(lo, sym)} – {fmt(hi, sym)}",
-             f"Prix actuel (source) : {fmt(cur, sym)}"]
-    if sig.get("why"):
-        lines.append("Atouts : " + ", ".join(sig["why"]))
-    if sig["setup"] == "S2" and sig.get("phase") == "armed":
-        lines.append("👉 Attends le RETOUR sur la ligne cassée, puis la confirmation M5.")
-    else:
-        lines.append("👉 N'entre PAS encore. Attends la confirmation M5.")
-    return "\n".join(lines)
-
-
-def levels_for(sig, entry):
-    d = sig["dir"]
-    sl = sig["stop_ref"]
-    R = abs(entry - sl)
-    return dict(entry=entry, sl=sl, tp1=entry + d * R, tp2=entry + d * 2 * R, tp3=sig["target"]), R
-
-
-def msg_entry(sig, lv, R, cur, conf_t):
-    sym = sig["symbol"]
-    rr3 = abs(lv["tp3"] - lv["entry"]) / R
-    t = pd.Timestamp(conf_t).tz_convert(C.LOCAL_TZ)
-    return "\n".join([
-        f"<b>{side(sig['dir'])} – CONFIRMATION M5 – ENTRER</b>",
-        f"<b>{sym}</b> · zone M{sig['tf']} · {NAMES[sig['setup']]}" + (f" · {sig['kind']}" if sig.get("kind") else ""),
-        f"{stars_txt(sig)}  Confirmé à {t:%H:%M}",
-        "",
-        f"Entrée : {ecart(lv['entry'], cur, sym)}",
-        f"Stop : {ecart(lv['sl'], cur, sym)}",
-        f"TP1 (1R) : {ecart(lv['tp1'], cur, sym)} → ferme ½ + BE",
-        f"TP2 (2R) : {ecart(lv['tp2'], cur, sym)}",
-        f"TP3 ({rr3:.1f}R) : {ecart(lv['tp3'], cur, sym)}",
-        "",
-        "(entre parenthèses : écart avec le prix actuel – reporte l'écart sur ton prix Exness)",
-        C.RISK_TEXT,
-    ])
-
-
-def msg_ds(sig, cur):
-    sym = sig["symbol"]
-    lo, hi = sig["zone"]
-    valid = sig["phase"] == "valid"
-    head = f"{side(sig['dir'])} – DOUBLE STRUCTURE – VALIDÉ" if valid else "⏳ DOUBLE STRUCTURE – À ATTENDRE"
-    lines = [f"<b>{head}</b>",
-             f"<b>{sym} M{sig['tf']}</b> · Structure 2 : {sig['kind']} ({sig['archi']})",
-             f"Zone psychologique : {fmt(lo, sym)} – {fmt(hi, sym)}",
-             f"EMA 100 : {'OK' if sig['ema_ok'] else 'NON'}",
-             ""]
-    if valid:
-        lines += [f"Entrée (clôture) : {ecart(sig['entry'], cur, sym)}"]
-    else:
-        lines += [f"Entrée si clôture franche hors zone vers : {ecart(sig['entry'], cur, sym)}"]
-    lines += [f"Stop (Dow) : {ecart(sig['stop_ref'], cur, sym)}",
-              f"Take profit (début structure 1) : {ecart(sig['target'], cur, sym)}",
-              f"Ratio initial : {sig['rr']:.2f} (minimum 2,5)", ""]
-    lines.append("👉 Entre sur cette clôture." if valid else "👉 Mets une alerte de prix, attends la CLÔTURE de la bougie hors zone.")
-    lines.append(C.RISK_TEXT)
-    return "\n".join(lines)
+def send_text(text):
+    if DRY or not TOKEN:
+        print(text)
+        return
+    requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+                  data={"chat_id": CHAT, "text": text, "parse_mode": "HTML"}, timeout=30)
 
 
 # ------------------------------------------------------------ état
 def load_state():
     try:
         with open(STATE_FILE, encoding="utf-8") as f:
-            return json.load(f)
+            st = json.load(f)
+        return st if isinstance(st, dict) and st.get("v") == 2 else {"v": 2, "sent": {}}
     except Exception:
-        return {}
+        return {"v": 2, "sent": {}}
 
 
 def save_state(st):
-    cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=4)
-    st = {k: v for k, v in st.items() if pd.Timestamp(v.get("seen", "2000-01-01T00:00:00+00:00")) > cutoff}
+    cut = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=5)
+    st["sent"] = {k: v for k, v in st["sent"].items() if pd.Timestamp(v) > cut}
     with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(st, f, ensure_ascii=False, indent=1, default=str)
+        json.dump(st, f, ensure_ascii=False, indent=1)
 
 
-# ------------------------------------------------------------ boucle
-def process_symbol(sym, df5, st, now):
-    if len(df5) < 500:
-        return
-    m5 = resample(df5, 5)
+# ------------------------------------------------------------ messages
+def ecart(p, cur, sym):
+    diff = p - cur
+    return f"{fmt(p, sym)} ({'+' if diff >= 0 else '−'}{fmt(abs(diff), sym)})"
+
+
+def tf_name(tf):
+    return {15: "M15", 30: "M30", 60: "H1"}.get(tf, f"M{tf}")
+
+
+def bt_lines(ev, st_sym, st_all):
+    per = "2 ans" if ev["tf"] == 60 else "60 jours"
+    if ev["code"] == "DS" and ev["tf"] == 60:
+        per = "6 mois"
+    s, a = st_sym, st_all
+    lines = []
+    if s["n"]:
+        lines.append(f"📊 Backtest {ev['name'].split(' –')[0]} – {ev['symbol']} {tf_name(ev['tf'])} ({per}) : "
+                     f"{s['n']} trouvés → {s['win']} ont touché le TP1 ({100 * s['win'] / s['n']:.0f} %)")
+        lines.append(f"     TP2 : {s['tp2']}/{s['n']} · résultat moyen {s['avg']:+.2f}R")
+    else:
+        lines.append(f"📊 Backtest {ev['symbol']} {tf_name(ev['tf'])} ({per}) : aucun cas passé trouvé")
+    if s["n"] < 3:
+        lines.append("     ⚠️ peu de cas sur ce marché")
+    if a["n"]:
+        lines.append(f"     Tous marchés : {a['n']} → {a['win']} gagnants ({100 * a['win'] / a['n']:.0f} %) · moyenne {a['avg']:+.2f}R")
+    return lines
+
+
+def build_message(ev, h4lab, conf, lv, cur, bt, zones_txt):
+    sym, d = ev["symbol"], ev["dir"]
+    head = "🟢 <b>ACHÈTE MAINTENANT</b>" if d == 1 else "🔴 <b>VENDS MAINTENANT</b>"
+    R = abs(lv["entry"] - lv["sl"])
+    L = [f"{head} – <b>{sym}</b>",
+         f"① H4{' (contexte seulement)' if ev['code'] == 'DS' else ''} : {h4lab}",
+         f"② Setup {tf_name(ev['tf'])} : {ev['name']}" + (f" ({'; '.join(ev['info'])})" if ev["info"] else "")]
+    if ev["code"] == "DS":
+        L.append(f"③ Confirmation {tf_name(ev['tf'])} : clôture franche hors de la zone psychologique (règle Benjamin)")
+    else:
+        b = f"✅ {conf['pattern']}" if conf["pattern"] else "❌"
+        L.append(f"③ Confirmations M5 : bougie {b} · AMD {'✅' if conf.get('amd') else '❌'}")
+    L += ["",
+          f"Entrée : {ecart(lv['entry'], cur, sym)}",
+          f"Stop : {ecart(lv['sl'], cur, sym)}",
+          f"TP1 (1R) : {ecart(lv['tp1'], cur, sym)} → ferme ½ + BE",
+          f"TP2 (2R) : {ecart(lv['tp2'], cur, sym)}"]
+    if lv.get("tp3") is not None:
+        L.append(f"TP3 ({abs(lv['tp3'] - lv['entry']) / R:.1f}R) : {ecart(lv['tp3'], cur, sym)} = {ev['target_label']}")
+    if zones_txt:
+        L.append(zones_txt)
+    L += [""] + bt + ["", "(entre parenthèses : écart avec le prix actuel – reporte-le sur ton prix Exness)", C.RISK_TEXT]
+    return "\n".join(L)
+
+
+# ------------------------------------------------------------ analyse d'un marché
+def analyse(sym, ticker, now):
+    df5 = fetch(ticker, "5m", "59d")
+    if df5.empty:
+        print(sym, ": pas de données 5m")
+        return None
+    df60 = fetch(ticker, "60m", "730d")
+    if df60.empty:
+        df60 = df5
+    fr = {5: resample(df5, 5, now), 15: resample(df5, 15, now), 30: resample(df5, 30, now), 60: resample(df60, 60, now)}
+    h4 = resample(df60, 240, now)
+    if len(h4) < 120:
+        print(sym, ": historique H4 insuffisant")
+        return None
+    ctx = H4Context(h4)
+    events = []
+    for code, cfg in C.SETUPS.items():
+        if not cfg["on"] or (code == "DS" and sym not in C.FOREX):
+            continue
+        for tf in cfg["tfs"]:
+            df = fr[tf]
+            start = max(0, len(df) - 3000) if code == "DS" else None
+            try:
+                evs = detect(code, df, sym, tf, start)
+            except Exception:
+                traceback.print_exc()
+                continue
+            for ev in evs:
+                if code != "DS":
+                    allowed, _, _ = ctx.at(ev["tclose"])
+                    if allowed != ev["dir"]:
+                        continue
+                ev["bt"] = simulate(df, ev)
+                events.append(ev)
+    return dict(sym=sym, fr=fr, h4=h4, ctx=ctx, events=events)
+
+
+def live_alerts(A, pooled, st, now):
+    sym, fr, ctx = A["sym"], A["fr"], A["ctx"]
+    m5 = fr[5]
     cur = float(m5["close"].iloc[-1])
-    tfs = {tf: resample(df5, tf) for tf in set(C.S1_TFS + C.S2_TFS + C.S3_TFS)}
-    bias = h4_bias(df5, C.EMA_BIAS, C.SWING_N)
-    last_t = m5.index[-1]
-    sess_ok = in_sessions(last_t, C.LOCAL_TZ, C.SESSIONS)
-    news = news_block(sym, now, C.NEWS_MINUTES)
-
-    # 1) faire avancer les zones déjà annoncées
-    for key, sig in list(st.items()):
-        if sig.get("symbol") != sym or sig.get("phase") in ("done", "invalid", "expired", "valid", "wait"):
+    out = []
+    for ev in A["events"]:
+        tclose = pd.Timestamp(ev["tclose"])
+        key = ev["key"]
+        if key in st["sent"]:
             continue
-        df = tfs[sig["tf"]]
-        if sig["phase"] == "armed":                   # figure cassée : attendre le retest
-            res, t = S.s2_retest(df, sig)
-            if res == "touched":
-                sig["phase"], sig["touch_t"] = "touched", str(t)
-            elif res in ("invalid", "expired"):
-                sig["phase"] = res
+        mine = [e["bt"] for e in A["events"] if e["code"] == ev["code"] and e["tf"] == ev["tf"] and e is not ev]
+        st_sym = stats(mine)
+        st_all = stats([r for r, k in pooled if k == (ev["code"], ev["tf"]) and r is not ev["bt"]])
+        d = ev["dir"]
+        if ev["code"] == "DS":
+            if tclose < now - pd.Timedelta(minutes=20 + ev["tf"]):
                 continue
-            else:
+            if not in_sessions(tclose, C.DS_TZ, [C.DS_HOURS]) or news_block(sym, now, 30):
                 continue
-        res, info = S.m5_confirm(m5, sig["touch_t"], sig["dir"], *sig["zone"])
-        if res != "confirmed":
-            if res in ("invalid", "expired"):
-                sig["phase"] = res
-            continue
-        conf_t, entry = info
-        lv, R = levels_for(sig, entry)
-        sig["phase"] = "done"
-        if R <= 0 or abs(lv["tp3"] - entry) < C.MIN_RR_TP3 * R:
-            print(f"{key} : TP3 < 2R, pas de trade")
-            continue
-        if sig["dir"] * (cur - entry) > 0.5 * R:
-            print(f"{key} : trop tard, le prix est déjà parti")
-            continue
-        if news or not sess_ok:
-            continue
-        png = render(df, sig, f"{sym} M{sig['tf']} – {side_plain(sig['dir'])} – confirmation M5",
-                     C.EMA_ZONE, levels=lv)
-        send(msg_entry(sig, lv, R, cur, conf_t), png)
-
-    # 2) nouvelles zones
-    if not (sess_ok and not news):
-        return
-    new = []
-    if C.USE_SETUP1_OB:
-        for tf in C.S1_TFS:
-            new += S.setup1(tfs[tf], sym, tf, bias)
-    if C.USE_SETUP2_FIGURES:
-        for tf in C.S2_TFS:
-            new += S.setup2(tfs[tf], sym, tf, bias)
-    for sig in new:
-        if sig["key"] in st:
-            continue
-        sig.setdefault("phase", "touched")
-        sig["seen"] = str(now)
-        st[sig["key"]] = sig
-        png = render(tfs[sig["tf"]], sig, f"{sym} M{sig['tf']} – {side_plain(sig['dir'])} – {sig.get('kind') or 'order block'} – zone touchée",
-                     C.EMA_ZONE)
-        send(msg_zone(sig, cur), png)
-
-
-def process_ds(sym, df5, st, now):
-    if sym not in C.DS_SYMBOLS or not C.USE_SETUP3_DS or len(df5) < 500:
-        return
-    t = resample(df5, 5).index[-1]
-    if not in_sessions(t, C.DS_TZ, [C.DS_HOURS]):
-        return
-    if news_block(sym, now, 30):
-        return
-    cur = float(df5["close"].iloc[-1])
-    for tf in C.S3_TFS:
-        df = resample(df5, tf)
-        for sig in S.setup3(df, sym, tf):
-            if sig["key"] in st:
+            entry = ev["entry_hint"]
+            conf = dict(t=ev["t"], pattern="Clôture franche hors zone", n_candles=1, amd=None)
+            df3 = fr[ev["tf"]]
+            ema3 = C.EMA_DS
+        else:
+            if tclose < now - pd.Timedelta(minutes=C.CONFIRM_WINDOW_MIN + 20):
                 continue
-            sig["seen"] = str(now)
-            st[sig["key"]] = sig
-            lv = dict(entry=sig["entry"], sl=sig["stop_ref"], tp=sig["target"])
-            png = render(df, sig, f"{sym} M{tf} – Double Structure – {'VALIDÉ' if sig['phase'] == 'valid' else 'À ATTENDRE'}",
-                         C.EMA_DS, levels=lv)
-            send(msg_ds(sig, cur), png)
+            conf = m5_confirm(m5, ev)
+            if conf is None:
+                continue
+            tconf = pd.Timestamp(conf["t"]) + pd.Timedelta(minutes=5)
+            if tconf < now - pd.Timedelta(minutes=C.MAX_ALERT_DELAY_MIN):
+                st["sent"][key] = str(now)            # confirmation trop ancienne : on oublie ce setup
+                continue
+            if not in_sessions(tconf, C.LOCAL_TZ, C.SESSIONS) or news_block(sym, now, C.NEWS_MINUTES):
+                continue
+            entry = conf["entry"]
+            df3 = m5
+            ema3 = C.EMA_SETUP
+        sl = ev["stop"]
+        R = d * (entry - sl)
+        if R <= 0 or d * (cur - sl) <= 0:
+            continue
+        if d * (cur - entry) > C.TOO_LATE_R * R:
+            print(key, ": trop tard, le prix est déjà parti")
+            st["sent"][key] = str(now)
+            continue
+        tp3 = ev["target"] if d * (ev["target"] - entry) > 2 * R else None
+        obj_note = None if tp3 is not None or d * (ev["target"] - entry) <= 0 else ev["target"]
+        lv = dict(entry=entry, sl=sl, tp1=entry + d * R, tp2=entry + 2 * d * R, tp3=tp3)
+        allowed, h4lab, _ = ctx.at(ev["tclose"])
+        sup, res = ctx.zones(ev["tclose"])
+        nz = (res[0] if d == 1 and res else sup[0] if d == -1 and sup else None)
+        ztxt = f"Prochaine zone H4 : {fmt(nz[0], sym)} – {fmt(nz[1], sym)}" if nz else ""
+        bt = bt_lines(ev, st_sym, st_all)
+        side = "ACHAT" if d == 1 else "VENTE"
+        p1 = render_h4(A["h4"], ctx, ev["tclose"], sym, "contexte" if ev["code"] == "DS" else f"on cherche des {side}S")
+        p2 = render_setup(fr[ev["tf"]], ev, C.EMA_DS if ev["code"] == "DS" else C.EMA_SETUP,
+                          f"② {sym} {tf_name(ev['tf'])} – SETUP : {ev['name']}")
+        lab3 = "CONFIRMATION " + ("M5" if ev["code"] != "DS" else tf_name(ev["tf"]))
+        p3 = render_entry(df3, ev, conf, lv, f"③ {sym} – {lab3} → {side} MAINTENANT", sym)
+        if obj_note is not None:
+            ztxt = (f"Objectif {ev['target_label']} : {fmt(obj_note, sym)} ({d * (obj_note - entry) / R:.1f}R, avant le TP2)\n" + ztxt).strip()
+        msg = build_message(ev, h4lab, conf, lv, cur, bt, ztxt)
+        out.append((key, [p1, p2, p3], msg, (d, conf["t"]), ev["tf"]))
+        st["sent"][key] = str(now)
+    # une seule alerte par confirmation : si le même mouvement est vu sur plusieurs UT, on garde la plus grande
+    out.sort(key=lambda x: -x[4])
+    seen, final = set(), []
+    for key, pngs, msg, sig, tf in out:
+        if sig in seen:
+            continue
+        seen.add(sig)
+        final.append((key, pngs, msg))
+    return final
 
 
 def main():
     if "--test" in sys.argv:
-        send("✅ <b>Scanner SMC connecté.</b>\nTu recevras ici les alertes des 3 setups.")
+        send_text("✅ <b>Scanner SMC v2 connecté.</b>\nChaque alerte arrivera avec 3 images : direction H4, setup, confirmation M5.")
         return
     now = pd.Timestamp.now(tz="UTC")
     st = load_state()
-    for sym, ticker in C.SYMBOLS.items():
+    results = []
+    for sym, tk in C.SYMBOLS.items():
+        if now.weekday() >= 5 and not sym.startswith("BTC"):
+            continue
         try:
-            if now.weekday() >= 5 and not sym.startswith("BTC"):
-                continue
-            df5 = fetch_5m(ticker)
-            if df5.empty:
-                print(sym, ": pas de données")
-                continue
-            process_symbol(sym, df5, st, now)
-            process_ds(sym, df5, st, now)
+            A = analyse(sym, tk, now)
+            if A:
+                results.append(A)
+                print(f"{sym} : {len(A['events'])} setups dans l'historique")
         except Exception:
             print("Erreur sur", sym)
+            traceback.print_exc()
+    pooled = [(e["bt"], (e["code"], e["tf"])) for A in results for e in A["events"]]
+    for A in results:
+        try:
+            for key, pngs, msg in live_alerts(A, pooled, st, now):
+                send_album(pngs, msg)
+        except Exception:
+            print("Erreur alerte", A["sym"])
             traceback.print_exc()
     save_state(st)
 
