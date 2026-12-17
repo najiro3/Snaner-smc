@@ -279,6 +279,9 @@ def demo_alert(now):
             if ev["dir"] * (entry - ev["stop"]) <= 0:
                 continue
             tconf = pd.Timestamp(conf["t"])
+            hours_ok = in_sessions(tconf, C.DS_TZ, [C.DS_HOURS]) if ev["code"] == "DS" else in_sessions(tconf, C.LOCAL_TZ, C.SESSIONS)
+            if not hours_ok:                       # l'exemple respecte les mêmes horaires que les vraies alertes
+                continue
             if best is None or tconf > best[0]:
                 best = (tconf, A, ev, conf, entry, df3)
             break

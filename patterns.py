@@ -211,7 +211,7 @@ def _channel_core(df, a, sym, tf, d):
         hi = lambda k: s * k + b_hi
         width = hi(j) - lo(j)
         start = min(lows[0], highs[0])
-        if width < C.MIN_FIG_ATR * A or j - start < 30:
+        if width < C.MIN_FIG_ATR * A or j - start < getattr(C, "CHANNEL_MIN_BARS", 50):   # canal d'au moins 50 bougies
             continue
         ch_id = (int(lows[0]), int(highs[0]))
         prims_base = [("line", _T(df, start), lo(start), _T(df, j), lo(j), BLUE, "CANAL", True),
@@ -437,7 +437,7 @@ def _ds_core(df, a, e100, sym, tf, d, start=None):
 
 
 # ============================================================ point d'entrée
-def detect(code, df, sym, tf, ds_start=None):
+def _detect(code, df, sym, tf, ds_start=None):
     """Tous les événements (achat et vente) d'un setup sur une unité de temps."""
     if len(df) < 120:
         return []
@@ -458,3 +458,12 @@ def detect(code, df, sym, tf, ds_start=None):
         e = ema(df["close"].values, C.EMA_DS)
         return _ds_core(df, a, e, sym, tf, 1, ds_start) + _ds_core(fl, a, -e, sym, tf, -1, ds_start)
     return []
+
+
+def detect(code, df, sym, tf, ds_start=None):
+    evs = _detect(code, df, sym, tf, ds_start)
+    if evs:
+        a = atr(df, C.ATR_LEN)
+        for ev in evs:
+            ev["atr"] = float(a[ev["j"]])      # taille d'une bougie normale du setup (sert au filtre de confirmation)
+    return evs

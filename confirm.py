@@ -112,6 +112,10 @@ def m5_confirm(m5, ev):
             if not (l[k0:j + 1].min() <= zhi + (zhi - zlo) * 1.5 and l[k0:j + 1].min() >= stop):
                 pat = None
         am = amd(m5, j, src)
+        # bougie de confirmation assez forte : au moins 15 % d'une bougie normale du setup
+        min_body = getattr(C, "CONFIRM_MIN_BODY_ATR", 0.15) * ev.get("atr", 0.0)
+        if abs(c[j] - o[j]) < min_body:
+            pat, am = None, None
         if pat or am:
             names = NAMES_BUY if d == 1 else NAMES_SELL
             if am and am.get("asia"):
