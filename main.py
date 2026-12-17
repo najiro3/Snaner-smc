@@ -165,6 +165,31 @@ def analyse(sym, ticker, now):
     return dict(sym=sym, fr=fr, h4=h4, ctx=ctx, events=events)
 
 
+def build_alert(A, ev, conf, entry, cur, st_sym, st_all, df3):
+    sym, ctx, fr = A["sym"], A["ctx"], A["fr"]
+    d = ev["dir"]
+    sl = ev["stop"]
+    R = d * (entry - sl)
+    tp3 = ev["target"] if d * (ev["target"] - entry) > 2 * R else None
+    obj_note = None if tp3 is not None or d * (ev["target"] - entry) <= 0 else ev["target"]
+    lv = dict(entry=entry, sl=sl, tp1=entry + d * R, tp2=entry + 2 * d * R, tp3=tp3)
+    allowed, h4lab, _ = ctx.at(ev["tclose"])
+    sup, res = ctx.zones(ev["tclose"])
+    nz = (res[0] if d == 1 and res else sup[0] if d == -1 and sup else None)
+    ztxt = f"Prochaine zone H4 : {fmt(nz[0], sym)} – {fmt(nz[1], sym)}" if nz else ""
+    bt = bt_lines(ev, st_sym, st_all)
+    side = "ACHAT" if d == 1 else "VENTE"
+    p1 = render_h4(A["h4"], ctx, ev["tclose"], sym, "contexte" if ev["code"] == "DS" else f"on cherche des {side}S")
+    p2 = render_setup(fr[ev["tf"]], ev, C.EMA_DS if ev["code"] == "DS" else C.EMA_SETUP,
+                      f"② {sym} {tf_name(ev['tf'])} – SETUP : {ev['name']}")
+    lab3 = "CONFIRMATION " + ("M5" if ev["code"] != "DS" else tf_name(ev["tf"]))
+    p3 = render_entry(df3, ev, conf, lv, f"③ {sym} – {lab3} → {side} MAINTENANT", sym)
+    if obj_note is not None:
+        ztxt = (f"Objectif {ev['target_label']} : {fmt(obj_note, sym)} ({d * (obj_note - entry) / R:.1f}R, avant le TP2)\n" + ztxt).strip()
+    msg = build_message(ev, h4lab, conf, lv, cur, bt, ztxt)
+    return [p1, p2, p3], msg
+
+
 def live_alerts(A, pooled, st, now):
     sym, fr, ctx = A["sym"], A["fr"], A["ctx"]
     m5 = fr[5]
@@ -211,24 +236,8 @@ def live_alerts(A, pooled, st, now):
             print(key, ": trop tard, le prix est déjà parti")
             st["sent"][key] = str(now)
             continue
-        tp3 = ev["target"] if d * (ev["target"] - entry) > 2 * R else None
-        obj_note = None if tp3 is not None or d * (ev["target"] - entry) <= 0 else ev["target"]
-        lv = dict(entry=entry, sl=sl, tp1=entry + d * R, tp2=entry + 2 * d * R, tp3=tp3)
-        allowed, h4lab, _ = ctx.at(ev["tclose"])
-        sup, res = ctx.zones(ev["tclose"])
-        nz = (res[0] if d == 1 and res else sup[0] if d == -1 and sup else None)
-        ztxt = f"Prochaine zone H4 : {fmt(nz[0], sym)} – {fmt(nz[1], sym)}" if nz else ""
-        bt = bt_lines(ev, st_sym, st_all)
-        side = "ACHAT" if d == 1 else "VENTE"
-        p1 = render_h4(A["h4"], ctx, ev["tclose"], sym, "contexte" if ev["code"] == "DS" else f"on cherche des {side}S")
-        p2 = render_setup(fr[ev["tf"]], ev, C.EMA_DS if ev["code"] == "DS" else C.EMA_SETUP,
-                          f"② {sym} {tf_name(ev['tf'])} – SETUP : {ev['name']}")
-        lab3 = "CONFIRMATION " + ("M5" if ev["code"] != "DS" else tf_name(ev["tf"]))
-        p3 = render_entry(df3, ev, conf, lv, f"③ {sym} – {lab3} → {side} MAINTENANT", sym)
-        if obj_note is not None:
-            ztxt = (f"Objectif {ev['target_label']} : {fmt(obj_note, sym)} ({d * (obj_note - entry) / R:.1f}R, avant le TP2)\n" + ztxt).strip()
-        msg = build_message(ev, h4lab, conf, lv, cur, bt, ztxt)
-        out.append((key, [p1, p2, p3], msg, (d, conf["t"]), ev["tf"]))
+        p_list, msg = build_alert(A, ev, conf, entry, cur, st_sym, st_all, df3)
+        out.append((key, p_list, msg, (d, conf["t"]), ev["tf"]))
         st["sent"][key] = str(now)
     # une seule alerte par confirmation : si le même mouvement est vu sur plusieurs UT, on garde la plus grande
     out.sort(key=lambda x: -x[4])
@@ -241,9 +250,59 @@ def live_alerts(A, pooled, st, now):
     return final
 
 
+def demo_alert(now):
+    """TEST : renvoie le dernier setup confirmé trouvé dans l'historique, avec ses 3 images."""
+    results = []
+    for sym, tk in C.SYMBOLS.items():
+        try:
+            A = analyse(sym, tk, now)
+            if A:
+                results.append(A)
+        except Exception:
+            traceback.print_exc()
+    pooled = [(e["bt"], (e["code"], e["tf"])) for A in results for e in A["events"]]
+    best = None
+    for A in results:
+        m5 = A["fr"][5]
+        evs = sorted(A["events"], key=lambda e: e["tclose"], reverse=True)
+        for ev in evs[:60]:
+            if pd.Timestamp(ev["tclose"]) < m5.index[0] + pd.Timedelta(days=1):
+                continue
+            if ev["code"] == "DS":
+                conf = dict(t=ev["t"], pattern="Clôture franche hors zone", n_candles=1, amd=None)
+                entry, df3 = ev["entry_hint"], A["fr"][ev["tf"]]
+            else:
+                conf = m5_confirm(m5, ev)
+                if conf is None:
+                    continue
+                entry, df3 = conf["entry"], m5
+            if ev["dir"] * (entry - ev["stop"]) <= 0:
+                continue
+            tconf = pd.Timestamp(conf["t"])
+            if best is None or tconf > best[0]:
+                best = (tconf, A, ev, conf, entry, df3)
+            break
+    if best is None:
+        send_text("🧪 TEST : aucun setup confirmé trouvé dans l'historique récent.")
+        return
+    tconf, A, ev, conf, entry, df3 = best
+    st_sym = stats([e["bt"] for e in A["events"] if e["code"] == ev["code"] and e["tf"] == ev["tf"] and e is not ev])
+    st_all = stats([r for r, k in pooled if k == (ev["code"], ev["tf"]) and r is not ev["bt"]])
+    pngs, msg = build_alert(A, ev, conf, entry, entry, st_sym, st_all, df3)
+    quand = tconf.tz_convert(C.LOCAL_TZ).strftime("%d/%m à %H:%M")
+    msg = f"🧪 <b>TEST – ancien setup du {quand}</b> (exemple, NE PAS TRADER)\n\n" + msg
+    send_album(pngs, msg)
+
+
 def main():
     if "--test" in sys.argv:
-        send_text("✅ <b>Scanner SMC v2 connecté.</b>\nChaque alerte arrivera avec 3 images : direction H4, setup, confirmation M5.")
+        send_text("✅ <b>Scanner SMC v2 connecté.</b>\nChaque alerte arrivera avec 3 images : direction H4, setup, confirmation M5.\n"
+                  "🧪 Un exemple d'alerte sur un ancien setup arrive dans 1 minute…")
+        try:
+            demo_alert(pd.Timestamp.now(tz="UTC"))
+        except Exception:
+            traceback.print_exc()
+            send_text("🧪 TEST : l'exemple d'alerte n'a pas pu être construit (voir le journal GitHub).")
         return
     now = pd.Timestamp.now(tz="UTC")
     st = load_state()
