@@ -5,7 +5,6 @@ import pandas as pd
 
 import config as C
 
-
 # ------------------------------------------------------------ données
 def fetch(ticker: str, interval: str, period: str) -> pd.DataFrame:
     import yfinance as yf
@@ -20,12 +19,10 @@ def fetch(ticker: str, interval: str, period: str) -> pd.DataFrame:
     df.index = pd.to_datetime(df.index, utc=True)
     return df[~df.index.duplicated()].sort_index()
 
-
 def resample(df: pd.DataFrame, minutes: int, now=None) -> pd.DataFrame:
     out = df.resample(f"{minutes}min", label="left", closed="left", origin="epoch").agg(
         {"open": "first", "high": "max", "low": "min", "close": "last"}).dropna()
     return closed_only(out, minutes, now)
-
 
 def closed_only(df, minutes, now=None):
     if df.empty:
@@ -35,22 +32,18 @@ def closed_only(df, minutes, now=None):
         return df.iloc[:-1]
     return df
 
-
 def flip(df):
     return pd.DataFrame({"open": -df["open"], "high": -df["low"], "low": -df["high"],
                          "close": -df["close"]}, index=df.index)
-
 
 # ------------------------------------------------------------ indicateurs
 def ema(x, n):
     return pd.Series(x).ewm(span=n, adjust=False).mean().values
 
-
 def atr(df, n=14):
     pc = df["close"].shift(1)
     tr = pd.concat([df["high"] - df["low"], (df["high"] - pc).abs(), (df["low"] - pc).abs()], axis=1).max(axis=1)
     return tr.ewm(alpha=1 / n, adjust=False).mean().values
-
 
 def pivots(h, l, n):
     m = len(h)
@@ -62,7 +55,6 @@ def pivots(h, l, n):
         if l[i] < l[i - n:i].min() and l[i] <= l[i + 1:i + n + 1].min():
             pl[i] = True
     return ph, pl
-
 
 def structure_series(h, l, c, n):
     """Direction du dernier BOS (clôture) à chaque bougie, sans regarder le futur."""
@@ -83,7 +75,6 @@ def structure_series(h, l, c, n):
             d, sl = -1, None
         out[j] = d
     return out
-
 
 # ------------------------------------------------------------ direction H4
 class H4Context:
@@ -121,7 +112,12 @@ class H4Context:
         return 0, "RANGE – prix au milieu (pas de trade)", "range"
 
     def zones(self, t, k_each=2):
-        """Grandes zones de support / résistance H4 (testées au moins 2 fois)."""
+        """Grandes zones de support / résistance H4 (testées au moins 2 fois).
+
+        Largeur limitée : chaque niveau est comparé au PREMIER niveau du
+        groupe (cur[0]) et non au précédent, sinon les pivots rapprochés
+        s'enchaînent et fusionnent en une zone géante.
+        """
         i = self.index_at(t)
         j0 = max(0, i - 300)
         h, l, c = self.h[j0:i + 1], self.l[j0:i + 1], self.c[i]
@@ -130,7 +126,7 @@ class H4Context:
         lv = sorted([h[k] for k in np.where(ph)[0]] + [l[k] for k in np.where(pl)[0]])
         clusters, cur = [], []
         for p in lv:
-            if cur and p - cur[-1] > 0.6 * a:
+            if cur and p - cur[0] > 0.5 * a:
                 clusters.append(cur)
                 cur = []
             cur.append(p)
@@ -141,20 +137,16 @@ class H4Context:
         sup = sorted([z for z in zs if z[1] < c], key=lambda z: -z[1])[:k_each]
         return sup, res
 
-
 # ------------------------------------------------------------ horaires / news
 def local_hour(t, tz):
     t = pd.Timestamp(t).tz_convert(tz)
     return t.hour + t.minute / 60
 
-
 def in_sessions(t, tz, sessions):
     hh = local_hour(t, tz)
     return any(a <= hh < b for a, b in sessions)
 
-
 _NEWS = None
-
 
 def news_block(symbol, now, minutes):
     global _NEWS
@@ -173,7 +165,6 @@ def news_block(symbol, now, minutes):
         if c in cur and abs((t - now).total_seconds()) <= minutes * 60:
             return f"{c} {title}"
     return None
-
 
 def fmt(p, symbol):
     if p is None or (isinstance(p, float) and np.isnan(p)):
